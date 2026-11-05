@@ -14,12 +14,6 @@ cd "$ROOT"
 
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 
-# 产物已存在且比所有源文件新 -> 跳过，避免重复构建。
-if [ -f build/worker/shim.mjs ] && [ -z "$(find src Cargo.toml Cargo.lock -newer build/worker/shim.mjs 2>/dev/null)" ]; then
-  log "Already built: build/worker/shim.mjs"
-  exit 0
-fi
-
 export OPENSSL_INCLUDE_DIR="${OPENSSL_INCLUDE_DIR:-/usr/include}"
 export OPENSSL_LIB_DIR="${OPENSSL_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
 log "OpenSSL: include=${OPENSSL_INCLUDE_DIR} lib=${OPENSSL_LIB_DIR}"
@@ -46,7 +40,24 @@ if ! command -v worker-build >/dev/null 2>&1; then
   ( cd "$(mktemp -d)" && cargo +stable install worker-build --version 0.8.7 --locked )
 fi
 
+# 使用内容指纹，避免 Git checkout 时间戳或配置变更导致误复用旧产物。
+# 只有全部产物存在且上次构建成功，才允许跳过。
+build_fingerprint="$({
+  find src .cargo -type f -print0 | sort -z | xargs -0 sha256sum
+  sha256sum Cargo.toml Cargo.lock rust-toolchain.toml scripts/build-ci.sh
+  rustc --version
+  worker-build --version
+  printf '%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" \
+    "${WASM_BINDGEN_BIN:-}" "${NO_MINIFY:-}"
+} | sha256sum | cut -d ' ' -f 1)"
+if [ -f build/worker/shim.mjs ] && [ -s build/index.js ] && [ -s build/index_bg.wasm ] \
+  && [ -f build/.fingerprint ] && [ "$(cat build/.fingerprint)" = "$build_fingerprint" ]; then
+  log "Already built: build/worker/shim.mjs"
+  exit 0
+fi
+
 log "Building wasm (release)"
-worker-build --release
+worker-build --release -- --locked
+printf '%s\n' "$build_fingerprint" > build/.fingerprint
 
 log "Done: build/worker/shim.mjs"

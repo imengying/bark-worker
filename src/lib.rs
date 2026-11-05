@@ -9,7 +9,7 @@ mod apns;
 mod app;
 mod payload;
 
-use worker::{event, Context, Env, Request, Response};
+use worker::{Context, Env, Request, Response, event};
 
 /// Worker 入口：`fetch` 事件，分发到 [`app`] 的路由器。
 #[event(fetch)]

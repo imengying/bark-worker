@@ -1,7 +1,6 @@
 //! HTTP 路由、白名单鉴权、设备 Token 存取与统一 JSON 响应。
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use futures_util::{StreamExt, stream};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -19,11 +18,9 @@ const ENV_DEVICE_KEY: &str = "DEVICE_KEY";
 /// KV 命名空间绑定名（必需）。
 const KV_BINDING: &str = "bark";
 
-thread_local! {
-    // Isolate 内设备 Token 缓存：device_key -> token。
-    static DEVICE_TOKEN_CACHE: RefCell<BTreeMap<String, String>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
+// 为 KV 读取和 APNs fetch 限制并发，预留 Worker 的连接配额。
+const BATCH_CONCURRENCY: usize = 4;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// 应用层错误：`(HTTP 状态码, 消息)`，统一转换为标准 JSON 响应。
 #[derive(Debug)]
@@ -31,10 +28,10 @@ pub struct AppError(u16, String);
 
 /// 批量推送中单个设备的结果。
 #[derive(Serialize)]
-struct BatchResult<'a> {
+struct BatchResult {
     code: u16,
     message: String,
-    device_key: &'a str,
+    device_key: String,
 }
 
 impl AppError {
@@ -65,11 +62,7 @@ struct ApiEnvelope<'a, T> {
 }
 
 /// 序列化为 JSON 响应（`Content-Type: application/json; charset=utf-8`）。
-fn respond<T: Serialize>(
-    status: u16,
-    message: &str,
-    data: Option<T>,
-) -> Result<Response, Error> {
+fn respond<T: Serialize>(status: u16, message: &str, data: Option<T>) -> Result<Response, Error> {
     let body = ApiEnvelope {
         code: status,
         message,
@@ -139,7 +132,7 @@ fn is_allowed(allowed: &[String], key: &str) -> bool {
 /// 供 `/:device_key/ping` 使用：避免未持有密钥者通过该路由探测服务。
 fn path_key_allowed(req: &Request, env: &Env) -> Result<(), AppError> {
     let path = req.path();
-    let key = segment(&path, 0).unwrap_or_default();
+    let key = decode_path_segment(&segment(&path, 0).unwrap_or_default())?;
     let allowed = device_keys(env)?;
     if is_allowed(&allowed, &key) {
         Ok(())
@@ -159,13 +152,9 @@ fn kv_store(env: &Env) -> Result<KvStore, AppError> {
     })
 }
 
-/// 读取指定设备的 Token：内存缓存 -> KV。
-///
-/// KV 读取不设 `cache_ttl`：`register` 刚写入的新 token 必须立刻生效。
+/// 从 KV 读取 Token，不再额外维护永不过期的 isolate 缓存。
+/// KV 本身仍是最终一致性的，其他区域更新可能延迟可见。
 async fn device_token(env: &Env, key: &str) -> Result<String, AppError> {
-    if let Some(token) = DEVICE_TOKEN_CACHE.with(|c| c.borrow().get(key).cloned()) {
-        return Ok(token);
-    }
     let stored = kv_store(env)?
         .get(&format!("{KV_TOKEN_PREFIX}{key}"))
         .text()
@@ -178,13 +167,11 @@ async fn device_token(env: &Env, key: &str) -> Result<String, AppError> {
         ));
     };
     let token = token.trim().to_string();
-    DEVICE_TOKEN_CACHE.with(|c| c.borrow_mut().insert(key.to_string(), token.clone()));
     Ok(token)
 }
 
-/// 写入指定设备的 Token：内存缓存 + KV。
+/// 写入成功后才返回；失败时不会留下与 KV 不一致的内存值。
 async fn save_device_token(env: &Env, key: &str, token: &str) -> Result<(), AppError> {
-    DEVICE_TOKEN_CACHE.with(|c| c.borrow_mut().insert(key.to_string(), token.to_string()));
     kv_store(env)?
         .put(&format!("{KV_TOKEN_PREFIX}{key}"), token)
         .map_err(|e| AppError::new(500, format!("KV write failed: {e}")))?
@@ -230,25 +217,42 @@ fn push_payload_from_pairs(pairs: &[(String, String)]) -> Result<PushPayload, Ap
                 })?);
             }
             _ => {
-                payload.extra.insert(key.clone(), Value::from(value.as_str()));
+                payload
+                    .extra
+                    .insert(key.clone(), Value::from(value.as_str()));
             }
         }
     }
     Ok(payload)
 }
 
+/// 流式读取并限制 JSON 请求体，避免大请求占满 Worker 内存。
+async fn read_json_text(req: &mut Request) -> Result<String, AppError> {
+    if req.inner().body().is_none() {
+        return Ok(String::new());
+    }
+    let mut stream = req.stream()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| AppError::new(400, format!("failed to read request body: {e}")))?;
+        if chunk.len() > MAX_REQUEST_BYTES - bytes.len() {
+            return Err(AppError::new(413, "request body exceeds 64 KiB"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| AppError::new(400, "request body must be UTF-8"))
+}
+
 /// 从 POST JSON Body 解析推送参数；Body 缺失或非 JSON 时静默忽略。
 ///
-/// `req.text()` 失败是真正的读取错误（连接中断、编码异常），必须上报，
+/// 读取失败（连接中断、编码异常）必须上报，
 /// 否则会静默推送一条空通知。
 async fn push_payload_from_json(req: &mut Request) -> Result<PushPayload, AppError> {
     if !is_json_request(req) {
         return Ok(PushPayload::default());
     }
-    let text = req
-        .text()
-        .await
-        .map_err(|e| AppError::new(400, format!("failed to read request body: {e}")))?;
+    let text = read_json_text(req).await?;
     if text.trim().is_empty() {
         return Ok(PushPayload::default());
     }
@@ -267,7 +271,13 @@ fn is_json_request(req: &Request) -> bool {
         .get("content-type")
         .ok()
         .flatten()
-        .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"))
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
 }
 
 /// 把 JSON 对象里的字符串字段按小写键名写回 `(key, token)`。
@@ -285,15 +295,21 @@ fn absorb_register_json(
     let Value::Object(obj) = serde_json::from_str::<Value>(text)
         .map_err(|e| AppError::new(400, format!("request bind failed: {e}")))?
     else {
-        return Ok(());
+        return Err(AppError::new(
+            400,
+            "registration body must be a JSON object",
+        ));
     };
     for (k, v) in obj {
-        let Some(s) = v.as_str() else { continue };
-        match k.as_str() {
-            "device_key" | "key" => *key = Some(s.to_string()),
-            "device_token" | "devicetoken" => *token = Some(s.to_string()),
-            _ => {}
-        }
+        let target = match k.as_str() {
+            "device_key" | "key" => &mut *key,
+            "device_token" | "devicetoken" => &mut *token,
+            _ => continue,
+        };
+        let value = v
+            .as_str()
+            .ok_or_else(|| AppError::new(400, format!("`{k}` must be a string")))?;
+        *target = Some(value.to_owned());
     }
     Ok(())
 }
@@ -308,13 +324,10 @@ async fn register(
     path_key: Option<String>,
 ) -> Result<Response, AppError> {
     let url = req.url()?;
-    let mut key: Option<String> = path_key;
+    let mut key: Option<String> = None;
     let mut token: Option<String> = None;
 
     for (k, v) in query_pairs(&url) {
-        if v.is_empty() {
-            continue;
-        }
         // 两套参数名对应两个调用方，都不是历史遗留：
         //   device_key / device_token —— 本服务 /push 的 JSON 契约与文档
         //   key / devicetoken        —— Bark 官方 App 注册（BarkApi.swift）
@@ -326,25 +339,29 @@ async fn register(
     }
 
     if is_json_request(req) {
-        let text = req
-            .text()
-            .await
-            .map_err(|e| AppError::new(400, format!("failed to read request body: {e}")))?;
+        let text = read_json_text(req).await?;
         absorb_register_json(&text, &mut key, &mut token)?;
     }
 
+    if path_key.is_some() {
+        key = path_key;
+    }
     let allowed = device_keys(env)?;
     let Some(key) = key.filter(|k| is_allowed(&allowed, k)) else {
         return Err(AppError::new(403, "forbidden"));
     };
 
     // 未传 token 时沿用该设备已存的 token。
-    let current = match token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    let current = match token.as_deref().map(str::trim) {
         Some(passed) => passed.to_string(),
         None => device_token(env, &key).await?,
     };
 
-    if current.len() > 160 || !current.chars().all(|c| c.is_ascii_hexdigit()) {
+    if current.is_empty()
+        || !current.len().is_multiple_of(2)
+        || current.len() > 160
+        || !current.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return Err(AppError::new(400, "device token is invalid"));
     }
 
@@ -362,11 +379,7 @@ async fn register(
 }
 
 /// 推送处理：合并 Query / JSON / 路径参数，白名单校验后调用 APNs。
-async fn push(
-    req: &mut Request,
-    env: &Env,
-    params: PushParams,
-) -> Result<Response, AppError> {
+async fn push(req: &mut Request, env: &Env, params: PushParams) -> Result<Response, AppError> {
     let url = req.url()?;
     // 合并优先级：Query -> 路径参数 -> JSON Body；路径 device_key 最高。
     let mut payload = push_payload_from_pairs(&query_pairs(&url))?;
@@ -402,6 +415,9 @@ async fn push(
 
     let priority: u8 = if payload.is_passive() { 5 } else { 10 };
     let body = payload.build_apns_body()?;
+    if body.len() > 4096 {
+        return Err(AppError::new(413, "APNs payload exceeds 4096 bytes"));
+    }
 
     // 单设备：直接返回 APNs 结果，保持原有响应形态。
     if let [only] = targets.as_slice() {
@@ -409,19 +425,30 @@ async fn push(
         return Ok(json_response(200, "success")?);
     }
 
-    // 多设备：逐个发送并汇总，失败不影响其它设备。
-    let mut results = Vec::with_capacity(targets.len());
-    for key in &targets {
-        let (code, message) = match send_one(env, key, &body, priority).await {
-            Ok(()) => (200, "success".to_string()),
-            Err(AppError(code, msg)) => (code, msg),
-        };
-        results.push(BatchResult {
-            code,
-            message,
-            device_key: key,
-        });
-    }
+    // 完成一项就开始下一项；最终按输入顺序汇总，单设备失败不影响其它设备。
+    let mut results: Vec<_> = stream::iter(targets.into_iter().enumerate())
+        .map(|(index, key)| {
+            let body = &body;
+            async move {
+                let (code, message) = match send_one(env, &key, body, priority).await {
+                    Ok(()) => (200, "success".to_string()),
+                    Err(AppError(code, msg)) => (code, msg),
+                };
+                (
+                    index,
+                    BatchResult {
+                        code,
+                        message,
+                        device_key: key,
+                    },
+                )
+            }
+        })
+        .buffer_unordered(BATCH_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let results: Vec<_> = results.into_iter().map(|(_, result)| result).collect();
     Ok(respond(200, "success", Some(results))?)
 }
 
@@ -482,14 +509,19 @@ fn route_segments(path: &str, populated: usize) -> Result<PushParams, AppError> 
             None => Ok(None),
         }
     };
-    let key = segment(path, 0).unwrap_or_default();
+    let key = decoded(0)?.unwrap_or_default();
     let (title, subtitle, body) = match populated {
         0 | 1 => (None, None, None),
         2 => (None, None, decoded(1)?),
         3 => (decoded(1)?, None, decoded(2)?),
         _ => (decoded(1)?, decoded(2)?, decoded(3)?),
     };
-    Ok(PushParams { key, title, subtitle, body })
+    Ok(PushParams {
+        key,
+        title,
+        subtitle,
+        body,
+    })
 }
 
 /// 路径参数。
@@ -533,14 +565,23 @@ pub fn router() -> Router<'static, ()> {
             "/:device_key/register",
             |mut req, ctx: RouteContext<()>| async move {
                 let path = req.path();
-                let key = segment(&path, 0);
+                let key = match segment(&path, 0)
+                    .map(|key| decode_path_segment(&key))
+                    .transpose()
+                {
+                    Ok(key) => key,
+                    Err(err) => return err.into_response(),
+                };
                 settle(register(&mut req, &ctx.env, key).await)
             },
         )
-        .or_else_any_method_async("/:device_key", |mut req, ctx: RouteContext<()>| async move {
-            let path = req.path();
-            settle(dispatch(&mut req, &ctx.env, &path, 1).await)
-        })
+        .or_else_any_method_async(
+            "/:device_key",
+            |mut req, ctx: RouteContext<()>| async move {
+                let path = req.path();
+                settle(dispatch(&mut req, &ctx.env, &path, 1).await)
+            },
+        )
         .or_else_any_method_async(
             "/:device_key/:body",
             |mut req, ctx: RouteContext<()>| async move {

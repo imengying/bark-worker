@@ -7,7 +7,7 @@
  *      Deploy command: bunx wrangler deploy
  *   3. 变量分两处，别放错：
  *      a) Settings -> Build -> Build variables and secrets
- *         BUN_VERSION = 1.4.3      （仅构建期可见，不进运行时）
+ *         BUN_VERSION = 1.4.4      （仅构建期可见，不进运行时）
  *      b) Settings -> Variables and Secrets（运行时，必须选 Secret）
  *         DEVICE_KEY = <自用密钥>
  *      放错的典型症状：/register 返回 "binding `DEVICE_KEY` is absent"。

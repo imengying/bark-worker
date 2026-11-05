@@ -7,7 +7,8 @@
 - 白名单多设备：`DEVICE_KEY` 逗号分隔配置多个 key，匹配才能注册与推送
 - Device Token 按设备存 KV（`token:{key}`），App 重装后重新 `/register` 即可
 - JWT 缓存 50 分钟，避免触发 APNs `429 TooManyProviderTokenUpdates`
-- 依赖精简：`worker` / `serde` / `serde_json` / `p256` / `sha2` / `base64` / `urlencoding`
+- 批量推送最多 4 个并发，适配 Worker 每次请求的外连限制；结果保持输入顺序
+- 依赖精简：`worker` / `futures-util` / `serde` / `serde_json` / `p256` / `base64` / `urlencoding`
 
 ## 部署
 
@@ -24,7 +25,7 @@
 
    | 变量 | 类型 | 说明 |
    | --- | --- | --- |
-   | `BUN_VERSION` | 明文 | `1.4.3` |
+   | `BUN_VERSION` | 明文 | `1.4.4` |
    | `DEVICE_KEY` | Secret | 推送密钥 |
 
 4. 首次部署会自动创建 KV 命名空间并绑定为 `bark`（无需手动创建或填 id）
@@ -86,7 +87,7 @@ KV 绑定名固定为 `bark`，按设备分键存储（`token:{device_key}`）�
 | `GET`/`POST` | `/:device_key/:title/:body` |
 | `GET`/`POST` | `/:device_key/:title/:subtitle/:body` |
 
-批量推送：`/push` 传 `device_keys`（数组或逗号分隔字符串），逐设备返回结果：
+批量推送：`/push` 传 `device_keys`（数组或逗号分隔字符串），最多 4 个设备并发发送，逐设备返回结果：
 
 ```bash
 curl -X POST "https://<worker>.workers.dev/push" \
@@ -116,6 +117,8 @@ curl -X POST "https://<worker>.workers.dev/push" \
 ```
 
 参数合并优先级：Query → 路径段 → JSON Body；路径 `device_key` 优先级最高。
+
+JSON 请求体上限为 64 KiB；最终 APNs 载荷上限为 4096 字节，超出返回 `413`。
 
 支持 `title`、`subtitle`、`body`、`sound`（默认 `1107`）、`badge`（必须是数字）、`level`，其余字段（`group`、`icon`、`url`、`copy`、`autoCopy`、`call`、`isArchive` 等）原样平铺到 APNs 顶层 JSON。
 
@@ -151,6 +154,15 @@ curl -X POST "https://<worker>.workers.dev/push" \
 ## 未实现
 
 MCP / D1 / `/info` / `/healthz` / HTTP Basic Auth / 表单解析 / 开放式注册。
+
+## 本地验证
+
+```bash
+bun install
+bun run test
+```
+
+测试需要 Node.js 22 或以上版本。先构建 WASM，再通过 Miniflare 验证路由、KV 注册与更新、输入限制、批量并发及 ES256 签名；APNs 请求由本地模拟服务接收。
 
 ## 已知限制
 

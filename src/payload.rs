@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// 推送请求参数。
 ///
@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 pub struct PushPayload {
     pub device_key: Option<String>,
     /// 批量推送目标；指定时忽略 `device_key`。
+    #[serde(default, deserialize_with = "deserialize_device_keys")]
     pub device_keys: Option<Vec<String>>,
     pub title: Option<String>,
     pub subtitle: Option<String>,
@@ -132,7 +133,10 @@ impl PushPayload {
                 }
                 continue;
             }
-            if matches!(key.as_str(), "device_key" | "device_keys" | "device_token") {
+            if matches!(
+                key.as_str(),
+                "device_key" | "device_keys" | "device_token" | "aps"
+            ) {
                 continue;
             }
             root.insert(key.clone(), value.clone());
@@ -152,4 +156,28 @@ pub struct RegisterData<'a> {
     pub key: &'a str,
     pub device_key: &'a str,
     pub device_token: &'a str,
+}
+
+// 与 Query 参数一致，JSON 也接受逗号分隔的设备列表。
+fn deserialize_device_keys<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Keys {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(
+        Option::<Keys>::deserialize(deserializer)?.map(|keys| match keys {
+            Keys::List(keys) => keys,
+            Keys::Text(text) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }),
+    )
 }
