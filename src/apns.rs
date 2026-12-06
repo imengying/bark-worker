@@ -7,12 +7,27 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey;
+use serde::{Deserialize, Serialize};
 use worker::{Date, Error, Headers, Method, Request, RequestInit};
 
 /// APNs 接入点。
 const APNS_HOST: &str = "https://api.push.apple.com/3/device/";
-/// Bark 官方 App 的 APNs Topic。
-const APNS_TOPIC: &str = "me.fin.bark";
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceType {
+    #[default]
+    Ios,
+    Watchos,
+}
+
+impl DeviceType {
+    fn topic(self) -> &'static str {
+        match self {
+            Self::Ios => "me.fin.bark",
+            Self::Watchos => "me.fin.bark.watch",
+        }
+    }
+}
 /// JWT 头部 `kid`。
 const APNS_KEY_ID: &str = "LH4T9V5U4R";
 /// JWT 载荷 `iss`。
@@ -82,13 +97,18 @@ fn auth_token(now: u64) -> Result<String, Error> {
 }
 
 /// 向 APNs 推送 JSON Body，返回 `(HTTP 状态码, 失败原因文本)`。
-pub async fn push(device_token: &str, body: &str, priority: u8) -> Result<(u16, String), Error> {
+pub async fn push(
+    device_token: &str,
+    device_type: DeviceType,
+    body: &str,
+    priority: u8,
+) -> Result<(u16, String), Error> {
     let token = auth_token(unix_now())?;
     let uri = format!("{APNS_HOST}{device_token}");
 
     let headers = Headers::new();
     headers.set("authorization", &format!("bearer {token}"))?;
-    headers.set("apns-topic", APNS_TOPIC)?;
+    headers.set("apns-topic", device_type.topic())?;
     headers.set("apns-push-type", "alert")?;
     headers.set("apns-priority", &priority.to_string())?;
     headers.set("content-type", "application/json")?;

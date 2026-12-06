@@ -1,8 +1,11 @@
 import { test, after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
-import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { Miniflare } from 'miniflare';
+
+const config = JSON.parse(readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
 
 let mf;
 const key = 'worker-test-key';
@@ -17,35 +20,54 @@ const pushes = [];
 let activePushes = 0;
 let maxActivePushes = 0;
 
+function createWorker(deviceKeys = [key, encodedKey, ...batchKeys].join(',')) {
+  return new Miniflare({
+    enableDevRegistry: false,
+    telemetry: { enabled: false },
+    workers: [{
+      config: {
+        name: config.name,
+        compatibilityDate: config.compatibility_date,
+        manifest: {
+          mainModule: 'index.js',
+          modules: {
+            'index.js': { type: 'esm', contents: readFileSync('build/index.js', 'utf8') },
+            'index_bg.wasm': { type: 'wasm', contents: readFileSync('build/index_bg.wasm') },
+          },
+        },
+        env: {
+          bark: { type: 'kv', id: 'bark' },
+          ...(deviceKeys === null ? {} : { DEVICE_KEY: { type: 'text', value: deviceKeys } }),
+        },
+      },
+      dev: {
+        outboundService: { type: 'fetcher', handler: async (request) => {
+          assert.equal(new URL(request.url).origin, 'https://api.push.apple.com');
+          const token = new URL(request.url).pathname.split('/').at(-1);
+          pushes.push({ token, headers: request.headers, body: await request.json() });
+          maxActivePushes = Math.max(maxActivePushes, ++activePushes);
+          try {
+            await setTimeout(token === tokens[0] ? 80 : 10);
+            if (token === tokens[2]) {
+              return new Response(JSON.stringify({ reason: 'BadDeviceToken' }), { status: 400 });
+            }
+            return new Response(null, { status: 200 });
+          } finally {
+            activePushes--;
+          }
+        } },
+      },
+    }],
+  });
+}
+
 before(async () => {
-  mf = new Miniflare(convertV4MiniflareOptions({
-    compatibilityDate: '2026-10-01',
-    modules: [
-      { type: 'ESModule', path: 'build/index.js' },
-      { type: 'CompiledWasm', path: 'build/index_bg.wasm' },
-    ],
-    kvNamespaces: ['bark'],
-    bindings: { DEVICE_KEY: [key, encodedKey, ...batchKeys].join(',') },
-    outboundService: async (request) => {
-      assert.equal(new URL(request.url).origin, 'https://api.push.apple.com');
-      const token = new URL(request.url).pathname.split('/').at(-1);
-      pushes.push({ token, headers: request.headers, body: await request.json() });
-      maxActivePushes = Math.max(maxActivePushes, ++activePushes);
-      try {
-        // 让各项按不同耗时完成，验证并发上限及结果排序。
-        await setTimeout(token === tokens[0] ? 80 : 10);
-        if (token === tokens[2]) {
-          return new Response(JSON.stringify({ reason: 'BadDeviceToken' }), { status: 400 });
-        }
-        return new Response(null, { status: 200 });
-      } finally {
-        activePushes--;
-      }
-    },
-  }));
+  mf = createWorker();
   await mf.ready;
   const kv = await mf.getKVNamespace('bark');
-  await Promise.all(batchKeys.map((key, i) => kv.put(`token:${key}`, tokens[i])));
+  await Promise.all(batchKeys.map((key, i) => kv.put(`token:${key}`, JSON.stringify({
+    token: tokens[i], device_type: i % 2 ? 'watchos' : 'ios', updated_at: Math.floor(Date.now() / 1000),
+  }))));
 });
 
 after(async () => {
@@ -91,9 +113,11 @@ test('register accepts JSON and path key overrides body key', async () => {
   });
   assert.equal(invalid.response.status, 400);
 
-  const stored = await request(`/register?device_key=${encodeURIComponent(key)}`);
-  assert.equal(stored.response.status, 200);
-  assert.equal(stored.body.data.device_token, 'ab'.repeat(32));
+  const kv = await mf.getKVNamespace('bark');
+  const stored = await kv.get(`token:${key}`, 'json');
+  assert.equal(stored.token, 'ab'.repeat(32));
+  assert.equal(stored.device_type, 'ios');
+  assert.ok(Math.abs(Date.now() / 1000 - stored.updated_at) < 5);
 });
 
 test('JSON request limit returns 413 before parsing', async () => {
@@ -107,7 +131,7 @@ test('JSON request limit returns 413 before parsing', async () => {
 });
 
 test('registration rejects malformed bodies and empty or invalid tokens without changing KV', async () => {
-  for (const body of ['{', '[]', 'null', '{"device_token":null}', '{"device_token":""}', '{"device_token":"abc"}', '{"device_token":"zz"}']) {
+  for (const body of ['{', '[]', 'null', '{}', '{"device_token":null}', '{"device_token":""}', '{"device_token":"abc"}', '{"device_token":"zz"}', JSON.stringify({device_token: 'aa'.repeat(81)}), JSON.stringify({device_token: 'aa', device_type: 'android'})]) {
     const result = await request(`/${key}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -116,11 +140,11 @@ test('registration rejects malformed bodies and empty or invalid tokens without 
     assert.equal(result.response.status, 400, body);
   }
   const kv = await mf.getKVNamespace('bark');
-  assert.equal(await kv.get(`token:${key}`), 'ab'.repeat(32));
+  assert.equal((await kv.get(`token:${key}`, 'json')).token, 'ab'.repeat(32));
 });
 
 test('encoded path keys work for Bark probes and registration', async () => {
-  const path = `/${encodeURIComponent(encodedKey)}`;
+  const path = `/${encodeURIComponent(encodedKey).replace('%2B', '+')}`;
   const ping = await request(`${path}/ping`);
   assert.equal(ping.response.status, 200);
   const result = await request(`${path}/register?devicetoken=${'cd'.repeat(32)}&key=wrong`);
@@ -139,7 +163,9 @@ test('APNs payload limit rejects large notifications before sending', async () =
   assert.equal(pushes.length, before);
 });
 
-test('batch sends concurrently, retains input order and isolates device failures', async () => {
+test('mixed iPhone and Watch batch retains order, limits concurrency and isolates failures', async () => {
+  const start = pushes.length;
+  maxActivePushes = 0;
   const result = await request('/push', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -151,13 +177,17 @@ test('batch sends concurrently, retains input order and isolates device failures
   assert.match(result.body.data[2].message, /BadDeviceToken/);
   assert.ok(maxActivePushes > 1);
   assert.ok(maxActivePushes <= 4);
+  const sent = pushes.slice(start);
+  for (let i = 0; i < tokens.length; i++) {
+    assert.equal(sent.find((push) => push.token === tokens[i]).headers.get('apns-topic'), i % 2 ? 'me.fin.bark.watch' : 'me.fin.bark');
+  }
 });
 
 test('push signs a valid ES256 JWT, preserves APNs fields and reads fresh KV tokens', async () => {
   const kv = await mf.getKVNamespace('bark');
   // 在 Worker 外更新 KV，覆盖曾经读取过的设备，防止 isolate 缓存永久返回旧值。
   const token = 'ef'.repeat(32);
-  await kv.put(`token:${batchKeys[0]}`, token);
+  await kv.put(`token:${batchKeys[0]}`, JSON.stringify({token, device_type: 'ios', updated_at: Math.floor(Date.now() / 1000)}));
   const result = await request('/push', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -174,8 +204,14 @@ test('push signs a valid ES256 JWT, preserves APNs fields and reads fresh KV tok
   assert.deepEqual(push.body.aps.alert, { body: 'hello' });
   assert.equal(push.body.aps.badge, 3);
   assert.equal(push.body.aps['interruption-level'], 'passive');
-  assert.deepEqual(push.body.ext, { ciphertext: 'encrypted', iv: 'nonce' });
+  assert.equal(push.body.ciphertext, 'encrypted');
+  assert.equal(push.body.iv, 'nonce');
+  assert.equal(push.body.ext, undefined);
   assert.equal(push.body.group, 'tests');
+  assert.equal(push.body.aps['thread-id'], 'tests');
+  assert.equal(push.body.aps.category, 'myNotificationCategory');
+  assert.equal(push.body.aps.sound, '1107.caf');
+  assert.equal(push.body.level, 'passive');
   assert.equal(push.body.device_key, undefined);
 
   const jwt = push.headers.get('authorization').slice('bearer '.length);
@@ -187,4 +223,129 @@ test('push signs a valid ES256 JWT, preserves APNs fields and reads fresh KV tok
   assert.ok(verify('sha256', Buffer.from(`${header}.${claims}`), {
     key: apnsPublicKey, dsaEncoding: 'ieee-p1363',
   }, Buffer.from(signature, 'base64url')));
+});
+
+function jsonPost(body) {
+  return { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+}
+
+test('current Bark Watch registration selects its APNs topic and can refresh to iPhone', async () => {
+  const token = '12'.repeat(32);
+  const registered = await request(`/${key}/register?key=wrong&devicetoken=${token}&device_type=watchos`);
+  assert.equal(registered.response.status, 200);
+  assert.equal(registered.body.data.key, key);
+  assert.equal(registered.body.data.device_type, 'watchos');
+  const result = await request(`/${key}/Watch`);
+  assert.equal(result.response.status, 200);
+  assert.equal(pushes.at(-1).token, token);
+  assert.equal(pushes.at(-1).headers.get('apns-topic'), 'me.fin.bark.watch');
+
+  const refreshed = await request('/register', jsonPost({key, devicetoken: '34'.repeat(32), device_type: 'ios'}));
+  assert.equal(refreshed.response.status, 200);
+  const sent = await request(`/${key}/iPhone`);
+  assert.equal(sent.response.status, 200);
+  assert.equal(pushes.at(-1).token, '34'.repeat(32));
+  assert.equal(pushes.at(-1).headers.get('apns-topic'), 'me.fin.bark');
+});
+
+test('soundUrl and encrypted payload fields reach the client with a visible fallback alert', async () => {
+  const soundUrl = 'https://example.com/voice.caf';
+  const result = await request('/push', jsonPost({
+    device_key: key, ciphertext: 'cipher', iv: 'iv', soundUrl, sound: 'minuet.caf',
+    level: 'critical', volume: '8', call: '1', markdown: '# Status',
+    aps: { alert: 'override' }, device_token: 'must-not-leak', device_type: 'watchos',
+  }));
+  assert.equal(result.response.status, 200);
+  const push = pushes.at(-1);
+  assert.deepEqual(push.body.aps.alert, { body: 'Empty Message' });
+  assert.equal(push.body.ciphertext, 'cipher');
+  assert.equal(push.body.iv, 'iv');
+  assert.equal(push.body.ext, undefined);
+  assert.equal(push.body.soundUrl, soundUrl);
+  assert.equal(push.body.aps.sound, 'minuet.caf');
+  assert.equal(push.body.aps['interruption-level'], 'critical');
+  assert.equal(push.body.level, 'critical');
+  assert.equal(push.body.volume, '8');
+  assert.equal(push.body.call, '1');
+  assert.equal(push.body.markdown, '# Status');
+  assert.equal(push.headers.get('apns-priority'), '10');
+  assert.equal(push.headers.get('apns-topic'), 'me.fin.bark');
+  assert.equal(push.body.device_token, undefined);
+  assert.equal(push.body.device_type, undefined);
+});
+
+test('request merge precedence and path decoding preserve the intended notification', async () => {
+  const result = await request(`/${key}/path-title/path-subtitle/path-body?title=query&body=query&badge=2`,
+    jsonPost({device_key: 'wrong', title: 'JSON title', body: 'JSON body', badge: 7}));
+  assert.equal(result.response.status, 200);
+  assert.deepEqual(pushes.at(-1).body.aps.alert, {title: 'JSON title', subtitle: 'path-subtitle', body: 'JSON body'});
+  assert.equal(pushes.at(-1).body.aps.badge, 7);
+
+  const encoded = await request(`/${encodeURIComponent(encodedKey).replace('%2B', '+')}/a+b%2Fc%20%E4%B8%AD?badge=0`);
+  assert.equal(encoded.response.status, 200);
+  assert.equal(pushes.at(-1).body.aps.alert.body, 'a+b/c 中');
+  assert.equal(pushes.at(-1).body.aps.badge, 0);
+});
+
+test('a forbidden batch member rejects the entire request before any push', async () => {
+  const start = pushes.length;
+  const result = await request('/push', jsonPost({device_keys: [key, 'wrong'], body: 'forbidden'}));
+  assert.equal(result.response.status, 403);
+  assert.equal(pushes.length, start);
+});
+
+test('explicit one-device batches return an array and empty batches do not fall back to a single key', async () => {
+  const result = await request('/push', jsonPost({device_keys: [key], body: 'one'}));
+  assert.equal(result.response.status, 200);
+  assert.deepEqual(result.body.data, [{code: 200, message: 'success', device_key: key}]);
+  const start = pushes.length;
+  const empty = await request('/push', jsonPost({device_keys: [], device_key: key, body: 'empty'}));
+  assert.equal(empty.response.status, 400);
+  assert.equal(pushes.length, start);
+});
+
+test('unsupported methods, paths and content types return JSON without sending notifications', async () => {
+  const start = pushes.length;
+  for (const [path, init, status] of [
+    [`/${key}/body`, {method: 'DELETE'}, 405],
+    [`/${key}/a/b/c/d`, undefined, 404],
+    [`/${key}/a/b/c/d/e`, undefined, 404],
+    ['/', undefined, 404],
+    ['/push', {method: 'POST', headers: {'content-type': 'text/plain'}, body: 'hello'}, 415],
+  ]) {
+    const result = await request(path, init);
+    assert.equal(result.response.status, status);
+    assert.equal(result.body.code, status);
+    assert.match(result.response.headers.get('content-type'), /application\/json/);
+    if (status === 405) assert.equal(result.response.headers.get('allow'), 'GET, POST');
+  }
+  assert.equal(pushes.length, start);
+});
+
+test('invalid typed fields and malformed JSON fail before APNs', async () => {
+  const start = pushes.length;
+  for (const fields of [{badge: -1}, {badge: 1.5}, {badge: '3'}, {level: 'unsupported'}, {device_keys: [1]}, {body: 42}]) {
+    const result = await request('/push', jsonPost({device_key: key, ...fields}));
+    assert.equal(result.response.status, 400, JSON.stringify(fields));
+  }
+  for (const body of ['{', '[]', 'null', '']) {
+    const result = await request('/push', {method: 'POST', headers: {'content-type': 'application/json'}, body});
+    assert.equal(result.response.status, 400);
+  }
+  assert.equal(pushes.length, start);
+});
+
+test('missing and empty DEVICE_KEY fail closed while the public probe remains available', async () => {
+  for (const configured of [null, ' , ']) {
+    const instance = createWorker(configured);
+    try {
+      const probe = await instance.dispatchFetch('http://worker.test/ping');
+      assert.equal(probe.status, 200);
+      const response = await instance.dispatchFetch(`http://worker.test/${key}/ping`);
+      assert.equal(response.status, 500);
+      assert.match((await response.json()).message, /DEVICE_KEY/);
+    } finally {
+      await instance.dispose();
+    }
+  }
 });
